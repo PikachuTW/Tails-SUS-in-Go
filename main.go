@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode"
 
@@ -24,9 +25,22 @@ const (
 	maxAttachmentBytes = 10 << 20
 )
 
-var errAttachmentsTooLarge = errors.New("attachments too large")
+var (
+	errAttachmentsTooLarge = errors.New("attachments too large")
+	errWebhooksFull        = errors.New("channel webhooks are full")
 
-var userMention = regexp.MustCompile(`^<@!?(\d+)>$`)
+	userMention = regexp.MustCompile(`^<@!?(\d+)>$`)
+	userID      = regexp.MustCompile(`^\d{17,20}$`)
+
+	threadParents  sync.Map
+	webhookEntries sync.Map
+)
+
+type webhookEntry struct {
+	guildID string
+	mu      sync.Mutex
+	webhook *discordgo.Webhook
+}
 
 func main() {
 	if env := os.Getenv("ENV"); env != "production" {
@@ -48,6 +62,7 @@ func main() {
 
 	discord.AddHandler(messageCreate)
 	discord.AddHandler(OnReady)
+	discord.AddHandler(webhooksUpdate)
 
 	if err := discord.Open(); err != nil {
 		log.Fatalf("error opening socket connection: %v", err)
@@ -67,6 +82,16 @@ func main() {
 
 func OnReady(bot *discordgo.Session, ready *discordgo.Ready) {
 	println("[READY] ", bot.State.User.Username)
+	webhookEntries.Clear()
+}
+
+func webhooksUpdate(bot *discordgo.Session, update *discordgo.WebhooksUpdate) {
+	webhookEntries.Range(func(channelID, entry any) bool {
+		if entry.(*webhookEntry).guildID == update.GuildID {
+			webhookEntries.Delete(channelID)
+		}
+		return true
+	})
 }
 
 func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
@@ -87,7 +112,7 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 	isSay := command == "s" || command == "say"
 	hasAttachments := isSay && len(message.Attachments) > 0
 	if !hasAttachments {
-		deleteMessage(bot, message)
+		go deleteMessage(bot, message)
 	}
 
 	if command == "ping" {
@@ -103,9 +128,11 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 		}
 
 		var target *discordgo.User
-		targetID := args[1]
+		var targetID string
 		if match := userMention.FindStringSubmatch(args[1]); match != nil {
 			targetID = match[1]
+		} else if userID.MatchString(args[1]) {
+			targetID = args[1]
 		}
 		for _, user := range message.Mentions {
 			if user.ID == targetID {
@@ -113,7 +140,7 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 				break
 			}
 		}
-		if target == nil {
+		if target == nil && targetID != "" {
 			user, err := bot.User(targetID)
 			if err != nil {
 				log.Printf("Error getting target user: %v", err)
@@ -139,33 +166,16 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			}
 		}
 		var content = skipFields(message.Content, 2)
-		webhooks, err := bot.ChannelWebhooks(message.ChannelID)
+		webhookChannelID, threadID := resolveWebhookChannel(bot, message.ChannelID)
+		webhook, err := getWebhook(bot, message.GuildID, webhookChannelID)
 		if err != nil {
-			log.Printf("Error getting channel webhooks: %v", err)
-			sendWebhookError(bot, message.ChannelID)
+			log.Printf("Error getting webhook: %v", err)
+			if errors.Is(err, errWebhooksFull) {
+				sendMessage(bot, message.ChannelID, "此頻道的Webhooks已經滿了，無法再創建，請刪除一些")
+			} else {
+				sendMessage(bot, message.ChannelID, "無法使用此頻道的Webhook，請確認機器人有「管理 Webhook」的權限")
+			}
 			return
-		}
-		var webhook *discordgo.Webhook
-		for i := 0; i < len(webhooks); i++ {
-			if webhooks[i].User != nil && webhooks[i].User.ID == bot.State.User.ID {
-				webhook = webhooks[i]
-				break
-			}
-		}
-		if webhook == nil {
-			if len(webhooks) >= 10 {
-				_, err := bot.ChannelMessageSend(message.ChannelID, "此頻道的Webhooks已經滿了，無法再創建，請刪除一些")
-				if err != nil {
-					log.Print("Error sending message: ", err)
-				}
-				return
-			}
-			webhook, err = bot.WebhookCreate(message.ChannelID, "Tails SUS Golang", "")
-			if err != nil {
-				log.Printf("Error creating webhook: %v", err)
-				sendWebhookError(bot, message.ChannelID)
-				return
-			}
 		}
 		var files []*discordgo.File
 		if hasAttachments {
@@ -181,7 +191,7 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			}
 			deleteMessage(bot, message)
 		}
-		_, err = bot.WebhookExecute(webhook.ID, webhook.Token, true, &discordgo.WebhookParams{
+		params := &discordgo.WebhookParams{
 			Content:   content,
 			Username:  userName,
 			AvatarURL: avatarURL,
@@ -189,19 +199,107 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			AllowedMentions: &discordgo.MessageAllowedMentions{
 				Parse: []discordgo.AllowedMentionType{discordgo.AllowedMentionTypeUsers},
 			},
-		})
+		}
+		_, err = bot.WebhookThreadExecute(webhook.ID, webhook.Token, true, threadID, params)
+		if isWebhookGone(err) {
+			webhookEntries.Delete(webhookChannelID)
+			webhook, err = getWebhook(bot, message.GuildID, webhookChannelID)
+			if err == nil {
+				err = rewindFiles(files)
+			}
+			if err == nil {
+				_, err = bot.WebhookThreadExecute(webhook.ID, webhook.Token, true, threadID, params)
+			}
+		}
 		if err != nil {
 			log.Printf("Error sending webhook: %v", err)
-			if hasAttachments {
-				sendMessage(bot, message.ChannelID, "附件傳送失敗，請重新傳一次")
-			}
+			sendMessage(bot, message.ChannelID, sendFailureReply(err, hasAttachments))
 			return
 		}
 	}
 }
 
-func sendWebhookError(bot *discordgo.Session, channelID string) {
-	sendMessage(bot, channelID, "無法使用此頻道的Webhook，請確認機器人有「管理 Webhook」的權限")
+func resolveWebhookChannel(bot *discordgo.Session, channelID string) (webhookChannelID string, threadID string) {
+	parentID, ok := threadParents.Load(channelID)
+	if !ok {
+		channel, err := bot.Channel(channelID)
+		if err != nil {
+			log.Printf("Error getting channel: %v", err)
+			return channelID, ""
+		}
+		parentID = ""
+		if channel.IsThread() {
+			parentID = channel.ParentID
+		}
+		threadParents.Store(channelID, parentID)
+	}
+	if parentID == "" {
+		return channelID, ""
+	}
+	return parentID.(string), channelID
+}
+
+func getWebhook(bot *discordgo.Session, guildID string, channelID string) (*discordgo.Webhook, error) {
+	value, _ := webhookEntries.LoadOrStore(channelID, &webhookEntry{guildID: guildID})
+	entry := value.(*webhookEntry)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	if entry.webhook != nil {
+		return entry.webhook, nil
+	}
+
+	webhooks, err := bot.ChannelWebhooks(channelID)
+	if err != nil {
+		return nil, err
+	}
+	for _, webhook := range webhooks {
+		if webhook.User != nil && webhook.User.ID == bot.State.User.ID {
+			entry.webhook = webhook
+			return webhook, nil
+		}
+	}
+	if len(webhooks) >= 10 {
+		return nil, errWebhooksFull
+	}
+
+	webhook, err := bot.WebhookCreate(channelID, "Tails SUS Golang", "")
+	if err != nil {
+		return nil, err
+	}
+	entry.webhook = webhook
+	return webhook, nil
+}
+
+func isWebhookGone(err error) bool {
+	var restErr *discordgo.RESTError
+	if !errors.As(err, &restErr) || restErr.Message == nil {
+		return false
+	}
+	return restErr.Message.Code == discordgo.ErrCodeUnknownWebhook ||
+		restErr.Message.Code == discordgo.ErrCodeInvalidWebhookTokenProvided
+}
+
+func rewindFiles(files []*discordgo.File) error {
+	for _, file := range files {
+		if seeker, ok := file.Reader.(io.Seeker); ok {
+			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func sendFailureReply(err error, hasAttachments bool) string {
+	var restErr *discordgo.RESTError
+	if errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusBadRequest {
+		return "訊息傳送失敗，可能是內容超過2000字，或名稱含有Discord不允許的字"
+	}
+	if hasAttachments {
+		return "附件傳送失敗，請重新傳一次"
+	}
+	return "訊息傳送失敗，請再試一次"
 }
 
 func sendMessage(bot *discordgo.Session, channelID string, content string) {
