@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,6 +17,8 @@ import (
 const (
 	prefix = "s?"
 )
+
+var userMention = regexp.MustCompile(`^<@!?(\d+)>$`)
 
 func main() {
 	if env := os.Getenv("ENV"); env != "production" {
@@ -91,10 +94,18 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 		}
 
 		var target *discordgo.User
-		if len(message.Mentions) >= 1 {
-			target = message.Mentions[0]
-		} else {
-			target, err = bot.User(args[1])
+		targetID := args[1]
+		if match := userMention.FindStringSubmatch(args[1]); match != nil {
+			targetID = match[1]
+		}
+		for _, user := range message.Mentions {
+			if user.ID == targetID {
+				target = user
+				break
+			}
+		}
+		if target == nil {
+			target, err = bot.User(targetID)
 			if err != nil {
 				log.Printf("Error getting target user: %v", err)
 			}
@@ -117,10 +128,15 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			}
 		}
 		var content = skipFields(message.Content, 2)
-		webhooks, _ := bot.ChannelWebhooks(message.ChannelID)
+		webhooks, err := bot.ChannelWebhooks(message.ChannelID)
+		if err != nil {
+			log.Printf("Error getting channel webhooks: %v", err)
+			sendWebhookError(bot, message.ChannelID)
+			return
+		}
 		var webhook *discordgo.Webhook
 		for i := 0; i < len(webhooks); i++ {
-			if webhooks[i].User.ID == bot.State.User.ID {
+			if webhooks[i].User != nil && webhooks[i].User.ID == bot.State.User.ID {
 				webhook = webhooks[i]
 				break
 			}
@@ -133,10 +149,14 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 				}
 				return
 			}
-			newWebhook, _ := bot.WebhookCreate(message.ChannelID, "Tails SUS Golang", "")
-			webhook = newWebhook
+			webhook, err = bot.WebhookCreate(message.ChannelID, "Tails SUS Golang", "")
+			if err != nil {
+				log.Printf("Error creating webhook: %v", err)
+				sendWebhookError(bot, message.ChannelID)
+				return
+			}
 		}
-		_, err := bot.WebhookExecute(webhook.ID, webhook.Token, true, &discordgo.WebhookParams{
+		_, err = bot.WebhookExecute(webhook.ID, webhook.Token, true, &discordgo.WebhookParams{
 			Content:   content,
 			Username:  userName,
 			AvatarURL: avatarURL,
@@ -148,6 +168,13 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			log.Printf("Error sending webhook: %v", err)
 			return
 		}
+	}
+}
+
+func sendWebhookError(bot *discordgo.Session, channelID string) {
+	_, err := bot.ChannelMessageSend(channelID, "無法使用此頻道的Webhook，請確認機器人有「管理 Webhook」的權限")
+	if err != nil {
+		log.Printf("Error sending message: %v", err)
 	}
 }
 

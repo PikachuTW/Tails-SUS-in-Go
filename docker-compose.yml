@@ -16,5 +16,6 @@ services:
     environment:
       - ENV=production
       - DISCORD_TOKEN
+    restart: unless-stopped
     profiles:
       - production
