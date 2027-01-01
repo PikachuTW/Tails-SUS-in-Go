@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -39,7 +41,7 @@ func handleSay(bot *discordgo.Session, message *discordgo.MessageCreate, args []
 	if hasAttachments {
 		files, err = downloadAttachments(bot, message.Attachments)
 		if err != nil {
-			log.Printf("Error downloading attachments: %v", err)
+			log.Printf("Error downloading attachments: %v", redactURL(err))
 			sendMessage(bot, message.ChannelID, downloadErrorReply(err))
 			return
 		}
@@ -56,7 +58,7 @@ func handleSay(bot *discordgo.Session, message *discordgo.MessageCreate, args []
 		},
 	})
 	if err != nil {
-		log.Printf("Error sending webhook: %v", err)
+		log.Printf("Error sending webhook: %v", redactURL(err))
 		sendMessage(bot, message.ChannelID, sendErrorReply(err, hasAttachments))
 	}
 }
@@ -110,6 +112,14 @@ func sendErrorReply(err error, hasAttachments bool) string {
 		return "附件傳送失敗，請重新傳一次"
 	}
 	return "訊息傳送失敗，請再試一次"
+}
+
+func redactURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s request failed: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
 }
 
 func skipFields(s string, n int) string {

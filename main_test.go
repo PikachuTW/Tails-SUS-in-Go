@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -46,6 +48,7 @@ type fakeDiscord struct {
 	executeStatus  int
 	downloadStatus int
 	latency        time.Duration
+	disconnectOn   string
 
 	mu         sync.Mutex
 	webhooks   []*discordgo.Webhook
@@ -78,6 +81,9 @@ func response(r *http.Request, status int, body string) *http.Response {
 
 func (f *fakeDiscord) RoundTrip(r *http.Request) (*http.Response, error) {
 	time.Sleep(f.latency)
+	if f.disconnectOn != "" && strings.Contains(r.URL.String(), f.disconnectOn) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -418,6 +424,33 @@ func TestSayReportsFailures(t *testing.T) {
 					t.Errorf("deletes = %d, want %d", got, tt.wantDeletes)
 				}
 			})
+		})
+	}
+}
+
+func TestSayDoesNotLogURLs(t *testing.T) {
+	for name, url := range map[string]string{
+		"webhook token":  "/webhooks/existing/token",
+		"attachment URL": "https://cdn.test/0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs strings.Builder
+			log.SetOutput(&logs)
+			defer log.SetOutput(os.Stderr)
+
+			discord := newFakeDiscord()
+			discord.disconnectOn = url
+			discord.receive(newMessage("s?say 小明", 1))
+
+			if !strings.Contains(logs.String(), io.ErrUnexpectedEOF.Error()) {
+				t.Errorf("logs do not contain the cause: %s", logs.String())
+			}
+			if strings.Contains(logs.String(), url) {
+				t.Errorf("logs contain %q: %s", url, logs.String())
+			}
+			if len(discord.replies) != 1 {
+				t.Errorf("replies = %+v, want 1", discord.replies)
+			}
 		})
 	}
 }
