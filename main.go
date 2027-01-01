@@ -23,6 +23,13 @@ import (
 const (
 	prefix             = "s?"
 	maxAttachmentBytes = 10 << 20
+	supportServerURL   = "https://discord.gg/HswZaneNjQ"
+	invitePermissions  = discordgo.PermissionViewChannel |
+		discordgo.PermissionSendMessages |
+		discordgo.PermissionSendMessagesInThreads |
+		discordgo.PermissionManageMessages |
+		discordgo.PermissionEmbedLinks |
+		discordgo.PermissionManageWebhooks
 )
 
 var (
@@ -35,6 +42,22 @@ var (
 	threadParents  sync.Map
 	webhookEntries sync.Map
 )
+
+var embedFooter = &discordgo.MessageEmbedFooter{
+	Text:    "Tails SUS | Made By Tails",
+	IconURL: "https://i.imgur.com/z7hotb4.jpg",
+}
+
+var helpEmbed = &discordgo.MessageEmbed{
+	Title: "**幫助頁面**",
+	Color: 0xffae00,
+	Fields: []*discordgo.MessageEmbedField{
+		{Name: "s?say [@用戶] [訊息]", Value: "模仿任何人說話"},
+		{Name: "s?invite", Value: "邀請我到你的伺服器"},
+		{Name: "s?ping", Value: "查看機器人延遲"},
+	},
+	Footer: embedFooter,
+}
 
 type webhookEntry struct {
 	guildID string
@@ -83,6 +106,10 @@ func main() {
 func OnReady(bot *discordgo.Session, ready *discordgo.Ready) {
 	println("[READY] ", bot.State.User.Username)
 	webhookEntries.Clear()
+
+	if err := bot.UpdateGameStatus(0, "s?help | Made By Tails"); err != nil {
+		log.Printf("Error updating status: %v", err)
+	}
 }
 
 func webhooksUpdate(bot *discordgo.Session, update *discordgo.WebhooksUpdate) {
@@ -118,6 +145,18 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 	if command == "ping" {
 		replyContent := "機器人延遲: " + strconv.FormatInt(bot.HeartbeatLatency().Milliseconds(), 10) + "ms"
 		_, err := bot.ChannelMessageSend(message.ChannelID, replyContent)
+		if err != nil {
+			log.Printf("Error sending message: %v", err)
+			return
+		}
+	} else if command == "help" {
+		_, err := bot.ChannelMessageSendEmbed(message.ChannelID, helpEmbed)
+		if err != nil {
+			log.Printf("Error sending message: %v", err)
+			return
+		}
+	} else if command == "invite" {
+		_, err := bot.ChannelMessageSendEmbed(message.ChannelID, inviteEmbed(bot.State.User.ID))
 		if err != nil {
 			log.Printf("Error sending message: %v", err)
 			return
@@ -216,6 +255,16 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			sendMessage(bot, message.ChannelID, sendFailureReply(err, hasAttachments))
 			return
 		}
+	}
+}
+
+func inviteEmbed(clientID string) *discordgo.MessageEmbed {
+	inviteURL := fmt.Sprintf("https://discord.com/api/oauth2/authorize?client_id=%s&permissions=%d&scope=bot", clientID, int64(invitePermissions))
+	return &discordgo.MessageEmbed{
+		Title:       "**邀請我**",
+		Color:       0xffae00,
+		Description: fmt.Sprintf("[邀請我到你的伺服器](%s)\n\n[機器人支援伺服器](%s)", inviteURL, supportServerURL),
+		Footer:      embedFooter,
 	}
 }
 
