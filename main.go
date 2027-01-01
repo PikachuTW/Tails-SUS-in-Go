@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"regexp"
@@ -15,8 +20,11 @@ import (
 )
 
 const (
-	prefix = "s?"
+	prefix             = "s?"
+	maxAttachmentBytes = 10 << 20
 )
+
+var errAttachmentsTooLarge = errors.New("attachments too large")
 
 var userMention = regexp.MustCompile(`^<@!?(\d+)>$`)
 
@@ -70,15 +78,16 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 		return
 	}
 
-	var err = bot.ChannelMessageDelete(message.ChannelID, message.ID)
-	if err != nil {
-		log.Println("Error deleting message: ", err)
-	}
-
 	args := strings.Fields(message.Content)
 	command := strings.ToLower(args[0])
 	if len(command) >= len(prefix) {
 		command = command[len(prefix):]
+	}
+
+	isSay := command == "s" || command == "say"
+	hasAttachments := isSay && len(message.Attachments) > 0
+	if !hasAttachments {
+		deleteMessage(bot, message)
 	}
 
 	if command == "ping" {
@@ -88,8 +97,8 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			log.Printf("Error sending message: %v", err)
 			return
 		}
-	} else if command == "s" || command == "say" {
-		if len(args) <= 2 {
+	} else if isSay {
+		if len(args) < 2 || (len(args) == 2 && !hasAttachments) {
 			return
 		}
 
@@ -105,9 +114,11 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			}
 		}
 		if target == nil {
-			target, err = bot.User(targetID)
+			user, err := bot.User(targetID)
 			if err != nil {
 				log.Printf("Error getting target user: %v", err)
+			} else {
+				target = user
 			}
 		}
 		var userName string
@@ -156,26 +167,99 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 				return
 			}
 		}
+		var files []*discordgo.File
+		if hasAttachments {
+			files, err = downloadAttachments(bot, message.Attachments)
+			if err != nil {
+				log.Printf("Error downloading attachments: %v", err)
+				reply := "附件下載失敗，請再試一次"
+				if errors.Is(err, errAttachmentsTooLarge) {
+					reply = "附件太大了，總共最多 " + strconv.Itoa(maxAttachmentBytes>>20) + " MB"
+				}
+				sendMessage(bot, message.ChannelID, reply)
+				return
+			}
+			deleteMessage(bot, message)
+		}
 		_, err = bot.WebhookExecute(webhook.ID, webhook.Token, true, &discordgo.WebhookParams{
 			Content:   content,
 			Username:  userName,
 			AvatarURL: avatarURL,
+			Files:     files,
 			AllowedMentions: &discordgo.MessageAllowedMentions{
 				Parse: []discordgo.AllowedMentionType{discordgo.AllowedMentionTypeUsers},
 			},
 		})
 		if err != nil {
 			log.Printf("Error sending webhook: %v", err)
+			if hasAttachments {
+				sendMessage(bot, message.ChannelID, "附件傳送失敗，請重新傳一次")
+			}
 			return
 		}
 	}
 }
 
 func sendWebhookError(bot *discordgo.Session, channelID string) {
-	_, err := bot.ChannelMessageSend(channelID, "無法使用此頻道的Webhook，請確認機器人有「管理 Webhook」的權限")
+	sendMessage(bot, channelID, "無法使用此頻道的Webhook，請確認機器人有「管理 Webhook」的權限")
+}
+
+func sendMessage(bot *discordgo.Session, channelID string, content string) {
+	_, err := bot.ChannelMessageSend(channelID, content)
 	if err != nil {
 		log.Printf("Error sending message: %v", err)
 	}
+}
+
+func deleteMessage(bot *discordgo.Session, message *discordgo.MessageCreate) {
+	err := bot.ChannelMessageDelete(message.ChannelID, message.ID)
+	if err != nil {
+		log.Println("Error deleting message: ", err)
+	}
+}
+
+func downloadAttachments(bot *discordgo.Session, attachments []*discordgo.MessageAttachment) ([]*discordgo.File, error) {
+	total := 0
+	for _, attachment := range attachments {
+		total += attachment.Size
+	}
+	if total > maxAttachmentBytes {
+		return nil, errAttachmentsTooLarge
+	}
+
+	files := make([]*discordgo.File, 0, len(attachments))
+	for _, attachment := range attachments {
+		data, err := download(bot.Client, attachment.URL)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, &discordgo.File{
+			Name:        attachment.Filename,
+			ContentType: attachment.ContentType,
+			Reader:      bytes.NewReader(data),
+		})
+	}
+	return files, nil
+}
+
+func download(client *http.Client, url string) ([]byte, error) {
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachmentBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAttachmentBytes {
+		return nil, errAttachmentsTooLarge
+	}
+	return data, nil
 }
 
 func skipFields(s string, n int) string {
