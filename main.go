@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/joho/godotenv"
@@ -115,7 +116,7 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 				}
 			}
 		}
-		var content = strings.Join(args[2:], " ")
+		var content = skipFields(message.Content, 2)
 		webhooks, _ := bot.ChannelWebhooks(message.ChannelID)
 		var webhook *discordgo.Webhook
 		for i := 0; i < len(webhooks); i++ {
@@ -148,4 +149,16 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 			return
 		}
 	}
+}
+
+func skipFields(s string, n int) string {
+	s = strings.TrimSpace(s)
+	for i := 0; i < n; i++ {
+		end := strings.IndexFunc(s, unicode.IsSpace)
+		if end == -1 {
+			return ""
+		}
+		s = strings.TrimLeftFunc(s[end:], unicode.IsSpace)
+	}
+	return s
 }
