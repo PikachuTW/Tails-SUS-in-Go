@@ -15,5 +15,6 @@ services:
       target: production
     environment:
       - ENV=production
+      - DISCORD_TOKEN
     profiles:
       - production

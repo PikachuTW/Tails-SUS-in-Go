@@ -1,4 +1,4 @@
-FROM golang AS development
+FROM golang:1.26.12 AS development
 
 WORKDIR /app
 
@@ -7,7 +7,7 @@ RUN go mod download
 
 CMD ["go", "run", "."]
 
-FROM golang AS builder
+FROM golang:1.26.12 AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ RUN go mod download
 
 RUN CGO_ENABLED=0 GOOS=linux go build -o /tails-social-go
 
-FROM alpine AS production
+FROM alpine:3.25.1 AS production
 
 WORKDIR /
 

@@ -1,0 +1,14 @@
+# 機密設定，不可進入映像檔
+.env
+.env.*
+
+# build 不需要的檔案
+.git
+.gitignore
+.dockerignore
+.claude
+.idea
+.vscode
+Dockerfile
+docker-compose.yml
+README.md
