@@ -103,8 +103,17 @@ func messageCreate(bot *discordgo.Session, message *discordgo.MessageCreate) {
 		if target == nil {
 			userName = args[1]
 		} else {
-			userName = target.Username
+			userName = target.DisplayName()
 			avatarURL = target.AvatarURL("")
+			if message.GuildID != "" {
+				member, err := bot.GuildMember(message.GuildID, target.ID)
+				if err != nil {
+					log.Printf("Error getting guild member, ignoring guild nickname and avatar: %v", err)
+				} else {
+					userName = member.DisplayName()
+					avatarURL = member.AvatarURL("")
+				}
+			}
 		}
 		var content = strings.Join(args[2:], " ")
 		webhooks, _ := bot.ChannelWebhooks(message.ChannelID)
